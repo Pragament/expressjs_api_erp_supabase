@@ -2,6 +2,8 @@
 
 Updated 15 December 2026. This guide deploys **only the student SSO API**; Slide Studio, HTML Studio and Sheet Studio remain GitHub Pages clients. The code/configuration is prepared; a Render service, DNS record and target-database migration have not been created/applied by these repository changes.
 
+> **Schools without a database URL:** with migration 008, each school needs only its Supabase URL and publishable key in `schools.json`, and Render needs no database setting. See [Schools without a database URL](README.md#schools-without-a-database-url). The steps below are for the `DATABASE_URL` setup, which still works.
+
 ## 1. Required values
 
 Use the existing shared school Supabase project with Ledger's `public.students` directory (`id`, `school_id`, `admission_number`, `phone`, `name`, `status`). The required shared/Ledger migrations must already exist. Do not install test mock schemas or run every old SQL file alphabetically.

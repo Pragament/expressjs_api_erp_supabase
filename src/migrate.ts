@@ -13,7 +13,7 @@ try{
   await client.query('create schema if not exists student_sso_private');
   await client.query('revoke all on schema student_sso_private from public,anon,authenticated');
   await client.query('create table if not exists student_sso_private.schema_migrations(name text primary key,checksum text not null)');
-  for(const name of sessionsOnly?['001_sessions.sql']:['001_sessions.sql','002_student_identity.sql','003_slide_studio_uuid_cloud.sql','004_html_studio_uuid_cloud.sql','005_levelup_quiz.sql','006_levelup_omr.sql','007_studio_activities.sql']){
+  for(const name of sessionsOnly?['001_sessions.sql']:['001_sessions.sql','002_student_identity.sql','003_slide_studio_uuid_cloud.sql','004_html_studio_uuid_cloud.sql','005_levelup_quiz.sql','006_levelup_omr.sql','007_studio_activities.sql','008_student_rpc_sessions.sql']){
     const sql=await readFile(new URL(`../sql/${name}`,import.meta.url),'utf8'),checksum=createHash('sha256').update(sql).digest('hex');
     const {rows}=await client.query('select checksum from student_sso_private.schema_migrations where name=$1',[name]);
     if(rows.length){if(rows[0].checksum!==checksum)throw new Error('Migration checksum changed.');continue;}

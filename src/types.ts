@@ -1,15 +1,16 @@
 import type {CountryCode} from 'libphonenumber-js';
-// One school = one Supabase project + its school UUID + a private runtime database connection.
-export interface School {key:string;name:string;project:string;schoolId:string;phoneCountry:CountryCode;databaseUrl:string;}
+// One school = one Supabase project, reached either through a private runtime database connection (databaseUrl)
+// or through the student functions in sql/008 with the public key. schoolId may be '' only in the second mode.
+export interface School {key:string;name:string;project:string;schoolId:string;phoneCountry:CountryCode;databaseUrl?:string;publishableKey?:string;}
 export interface Config {
   production:boolean;publicUrl:string;origins:string[];project:string;schoolId:string;
   phoneCountry:CountryCode;encryptionKey:Buffer;sessionMs:number;trustProxy:number;port:number;
-  databaseUrl:string;databaseSsl:boolean;apps:Record<string,string>;
+  databaseUrl?:string;databaseSsl:boolean;apps:Record<string,string>;
   // multiSchool: schools come from SCHOOLS_FILE and login needs a school PIN. Otherwise schools has the single .env school.
-  multiSchool:boolean;schools:School[];sessionDatabaseUrl:string;pinServiceUrl:string;
+  multiSchool:boolean;schools:School[];sessionDatabaseUrl?:string;pinServiceUrl:string;
 }
 export interface StudentRow extends Record<string,unknown> {id:string;admission_number:string;name:string;phone_e164:string|null;}
-export interface StudentSession {format:2;project:string;schoolId:string;studentId:string;fingerprint:string;csrf:string;expiresAt:number;}
+export interface StudentSession {format:2;project:string;schoolId:string;studentId:string;fingerprint:string;csrf:string;expiresAt:number;rpcToken?:string;}
 export interface SessionRecord extends Record<string,unknown> {encrypted_data:string;expires_at:Date|string|number;}
 export interface QueryExecutor {
   query<T extends Record<string,unknown> = Record<string,unknown>>(text:string,values?:unknown[]):Promise<{rows:T[]}>;
@@ -24,7 +25,13 @@ export interface Identity {
   fingerprint(row:StudentRow):string;accountKey(row:StudentRow):string;
   verify(admission:unknown,phone:unknown):Promise<StudentRow|null>;current(id:string):Promise<StudentRow|null>;
 }
-export interface SchoolRuntime {school:School;identity:Identity;cloud:Cloud;}
+export interface RpcSessionInfo {name:string;studentId:string;schoolId:string;expiresAt:number;}
+export interface RpcSchool {
+  login(admission:unknown,phone:unknown):Promise<string|null>;
+  session(token:string):Promise<RpcSessionInfo|null>;signOut(token:string):Promise<void>;
+}
+// Exactly one of identity (databaseUrl) and rpc (publishable key) is set.
+export interface SchoolRuntime {school:School;identity?:Identity;rpc?:RpcSchool;cloud:Cloud;}
 export interface SchoolRegistry {
   all():SchoolRuntime[];byProject(project:string):SchoolRuntime|null;
   bySession(session:{project:string;schoolId:string}):SchoolRuntime|null;byKey(key:unknown):SchoolRuntime|null;
@@ -37,6 +44,6 @@ export interface Cloud {
 }
 declare global {
   namespace Express {
-    interface Request {sessionHash?:string|null;studentSession:StudentSession;student:StudentRow;school:SchoolRuntime;}
+    interface Request {sessionHash?:string|null;studentSession:StudentSession;student:Pick<StudentRow,'id'|'name'>;school:SchoolRuntime;}
   }
 }

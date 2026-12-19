@@ -18,13 +18,15 @@ export function identityTag(config:Config,purpose:string,values:unknown):string{
   const key=hkdfSync('sha256',config.encryptionKey,Buffer.alloc(0),`technikh-sso-${purpose}-v2`,32);
   return createHmac('sha256',Buffer.from(key)).update(JSON.stringify(values)).digest('base64url');
 }
+// Opaque account ID shown to the apps. Both modes use it, so switching a school keeps students' local associations.
+export const accountKey=(config:Config,project:string,schoolId:string,id:string)=>identityTag(config,'account',[project,schoolId,id]);
 export function createIdentity({pool,config,school=config.schools[0]}:{pool:QueryExecutor;config:Config;school?:School}):Identity{
   if(!isSupportedCountry(school.phoneCountry))throw new Error('Invalid school phone country.');
   // Tags include the project and school, so the same student UUID in two schools never shares an account key.
   const fingerprint=(row:StudentRow)=>identityTag(config,'credentials',[school.project,school.schoolId,row.id,row.admission_number,row.phone_e164]);
   return {
     fingerprint,
-    accountKey:(row:StudentRow)=>identityTag(config,'account',[school.project,school.schoolId,row.id]),
+    accountKey:(row:StudentRow)=>accountKey(config,school.project,school.schoolId,row.id),
     async verify(admission:unknown,phone:unknown){
       const canonicalAdmission=validateAdmission(admission),canonicalPhone=normalizePhone(phone,school.phoneCountry);
       const {rows}=await pool.query<StudentRow>('select * from student_sso_private.lookup_login_student($1::uuid,$2::text)',[school.schoolId,canonicalAdmission]);

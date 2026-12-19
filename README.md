@@ -41,7 +41,7 @@ Configure `.env` with:
 | `ALLOWED_ORIGINS` | Exact allowed client origins; no wildcard |
 | `TRUST_PROXY_HOPS` | Exact trusted ingress proxy count: 0 locally; verify the deployment value |
 
-No public Supabase API key, service-role key or JWT signing key is needed by this backend's student verification/cloud path.
+Schools listed in `SCHOOLS_FILE` can use only their public publishable (anon) key instead of a database URL: see [Schools without a database URL](#schools-without-a-database-url). A service-role key or JWT signing key is never needed, and the server refuses one.
 
 Existing data is disposable test data. The migration runner applies each SQL file once with checksums in one transaction and an advisory lock. It requires explicit acknowledgment of the test cloud reset:
 
@@ -102,6 +102,48 @@ npm run migrate                      # once per school, with that school's admin
 npm run normalize:phones -- --apply  # once per school, with SCHOOL_ID/PHONE_DEFAULT_COUNTRY for that school
 ```
 Each school's database needs migrations 001–004 and the `technikh_sso_runtime` role. If one school's database is unreachable at startup, that school is logged (by name, never by URL) and the others keep working. Without `SCHOOLS_FILE`, the server runs in the original single-school mode and nothing changes.
+
+## Schools without a database URL
+
+A school in `SCHOOLS_FILE` needs only two values:
+
+```json
+{"schools":[{"supabaseUrl":"https://PROJECT.supabase.co","publishableKey":"sb_publishable_..."}]}
+```
+
+| Field | Without `databaseUrl` | With `databaseUrl` (unchanged) |
+| --- | --- | --- |
+| `supabaseUrl` | required | required |
+| `publishableKey` (or `anonKey`) | required; a secret/service_role key is refused | ignored |
+| `name` | optional; students see it after sign-in, default is the project hostname | optional |
+| `schoolId` | optional; set it only to admit one school of a project that holds several | required |
+| `phoneCountry` | optional, default `IN`; used for numbers typed without `+country` | required |
+
+If no school has a `databaseUrl`, do not set `SESSION_DATABASE_URL`, `DATABASE_URL` or `DATABASE_SSL`. The server never connects to PostgreSQL. Both kinds of school can be in one file; `SESSION_DATABASE_URL` and `DATABASE_SSL=true` are then still required for the old kind.
+
+**Set up the school's project once**, as its administrator. Run Ledger migration `14_student_section_enrollments.sql`, then SSO migrations 001 → 008 in order: either `npm run migrate` from your own computer with the administrative `DATABASE_URL`, or paste each file into the Supabase SQL Editor. Use one way per project: files run in the SQL Editor are not recorded for `npm run migrate`. A project that already has 001–007 needs only 008. `normalize:phones` is not needed: when `phone_e164` is empty, sign-in compares the complete registered `phone`.
+
+How it works (`sql/008_student_rpc_sessions.sql`):
+
+- The anon key is public, so the database enforces every rule itself. Only `anon` may call these functions:
+
+| Function | Does |
+| --- | --- |
+| `verify_student_login(admission_no, phone)` | `{"success":true,"token"}`, `{"success":false}`, or `{"success":false,"locked":true}` |
+| `student_session(session_token)` | The signed-in student's name and IDs, or null |
+| `student_app_action(session_token, app, action, payload)` | Slide Studio, HTML Studio, LevelUp and Studio activities |
+| `student_share_action(session_token, action, presentation_id)` | Share or unshare a presentation |
+| `student_shared_presentation(presentation_id, share_token)` | Open a share link (no sign-in) |
+| `student_sign_out(session_token)` | Deletes the session |
+
+- 5 wrong tries for one admission number lock it for 15 minutes. Unknown admission numbers behave the same, so nothing shows whether a student exists. Failures are forgotten 15 minutes after the last one, or after a successful sign-in.
+- The school's project stores only a SHA-256 hash of each session token. A session lasts up to 8 hours (a shorter `SESSION_HOURS` applies; a longer one does not) and ends on sign-out or when the student's phone, admission number or status changes.
+- The browser gets the same HttpOnly cookie as before. Here it holds the encrypted school, CSRF token and session token, so all apps still share one sign-in and no central session database is needed.
+- `anon` cannot read any student table. Ledger staff and LevelUp teachers keep their existing row-level-security access as `authenticated`.
+
+Limits to know about: anyone who knows an admission number can lock it for 15 minutes by typing wrong phones. The per-IP, PIN and cloud request limits are in server memory in this mode, so they restart with the server and do not cover direct calls to Supabase. Moving a school from `databaseUrl` to a key signs its students out once; their saved work stays linked.
+
+On Render: upload `schools.json` as a Secret File and set `SCHOOLS_FILE=/etc/secrets/schools.json`. Keep `SESSION_ENCRYPTION_KEY`, `SSO_PUBLIC_URL`, `ALLOWED_ORIGINS` and `TRUST_PROXY_HOPS`. The `*_RPC` settings are not used for these schools.
 
 ## Frontend integration
 
