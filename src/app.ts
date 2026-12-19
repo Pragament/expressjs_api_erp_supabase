@@ -2,11 +2,13 @@ import type {Request,Response,NextFunction,ErrorRequestHandler} from 'express';
 import type {Config,SessionStore,Identity,Cloud,StudentSession,StudentRow,SchoolRegistry,SchoolRuntime,PinResolver} from './types.js';
 import express from 'express';
 import helmet from 'helmet';
-import {digest,randomToken,seal,unseal,equalToken} from './crypto.js';
+import {COOKIE_SESSION,digest,randomToken,seal,unseal,equalToken} from './crypto.js';
 import {ApiError} from './errors.js';
-import {MISMATCH,UUID,validateAdmission} from './studentIdentity.js';
+import {MISMATCH,UUID,accountKey,validateAdmission} from './studentIdentity.js';
 import {registryFrom} from './schools.js';
 import {createPinResolver,validatePin} from './pin.js';
+// One message for every wrong detail with class PINs and passwords, so it never says which one was wrong.
+const FAILED="Those details didn't work. Check them, or use your class PIN to set a new password.";
 
 // Cloud apps take list/load/save; LevelUp takes its quiz actions (student_sso_private.levelup_student_action).
 const CLOUD_ACTIONS=['list','load','save'];
@@ -18,7 +20,16 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
   const app=express();app.disable('x-powered-by');app.set('trust proxy',config.trustProxy);app.use(helmet());
   const cookieName=config.production?'__Host-technikh-student':'technikh-student-dev';
   const cookieOptions={httpOnly:true,secure:config.production,sameSite:'lax' as const,path:'/'};
-  const cookieToken=(req:Request)=>{const value=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(`${cookieName}=`))?.slice(cookieName.length+1);return typeof value==='string'&&/^[A-Za-z0-9_-]{43}$/.test(value)?value:null;};
+  const cookieToken=(req:Request)=>{const value=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(`${cookieName}=`))?.slice(cookieName.length+1);return typeof value==='string'&&/^(?:[A-Za-z0-9_-]{43}|r1\.[A-Za-z0-9_-]{100,2000})$/.test(value)?value:null;};
+  // Two cookie values under one name. 43 characters: a random token for the central session database.
+  // "r1.": for a school without databaseUrl, the encrypted school, CSRF token and that school's own session token.
+  const openCookie=(token:string|null):{session:StudentSession;school:SchoolRuntime;rpcToken:string}|null=>{
+    if(!token?.startsWith('r1.'))return null;
+    try{const session=unseal(Buffer.from(token.slice(3),'base64url').toString('base64'),config.encryptionKey,COOKIE_SESSION),school=registry.bySession(session);
+      return school?.rpc&&session.rpcToken?{session,school,rpcToken:session.rpcToken}:null;}catch{return null;}
+  };
+  // Ends the server-side session behind a cookie value, whichever kind it is.
+  async function revoke(token:string){if(!token.startsWith('r1.'))return store.remove(digest(token));const opened=openCookie(token);if(opened)await opened.school.rpc!.signOut(opened.rpcToken);}
   const clearCookie=(res:Response)=>res.clearCookie(cookieName,cookieOptions);
   app.get('/healthz',(_req,res)=>res.json({ok:true}));
   app.use('/api',(req,res,next)=>{
@@ -31,21 +42,29 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
     if(req.method==='POST'&&!req.is('application/json'))throw new ApiError(415,'JSON_REQUIRED','Send an application/json request.');next();
   });
   const limit=async(key:string,max:number,ms:number)=>{if(!await store.limit(digest(key),max,ms)){const error=new ApiError(429,'TOO_MANY_ATTEMPTS','Too many attempts. Please wait and try again.');error.retryAfter=Math.ceil(ms/1000);throw error;}};
-  async function invalidate(req:Request,res:Response){if(req.sessionHash)await store.remove(req.sessionHash);clearCookie(res);throw new ApiError(401,'SIGN_IN_REQUIRED','Your student session ended. Sign in again.');}
+  async function invalidate(req:Request,res:Response){if(req.sessionHash&&!cookieToken(req)?.startsWith('r1.'))await store.remove(req.sessionHash);clearCookie(res);throw new ApiError(401,'SIGN_IN_REQUIRED','Your student session ended. Sign in again.');}
   async function authenticate(req:Request,res:Response,next:NextFunction){
     const token=cookieToken(req);req.sessionHash=token?digest(token):null;
+    if(token?.startsWith('r1.')){
+      const opened=openCookie(token);if(!opened||!(opened.session.expiresAt>Date.now()))return invalidate(req,res);
+      const info=await opened.school.rpc!.session(opened.rpcToken);
+      if(!info||info.studentId!==opened.session.studentId||info.schoolId!==opened.session.schoolId)return invalidate(req,res);
+      req.studentSession=opened.session;req.student={id:info.studentId,name:info.name,mustSetPassword:info.mustSetPassword};req.school=opened.school;return next();
+    }
     const record=token?await store.get(digest(token)):null;if(!record)return invalidate(req,res);
     let session;try{session=unseal(record.encrypted_data,config.encryptionKey);}catch{return invalidate(req,res);}
     // The session names its school; it is only valid while that exact school is still configured here.
     const school=registry.bySession(session);
-    if(session.format!==2||!school||!Number.isFinite(session.expiresAt)||session.expiresAt<=Date.now())return invalidate(req,res);
+    if(session.format!==2||!school?.identity||!Number.isFinite(session.expiresAt)||session.expiresAt<=Date.now())return invalidate(req,res);
     const current=await school.identity.current(session.studentId);
     if(!current||!equalToken(session.fingerprint,school.identity.fingerprint(current)))return invalidate(req,res);
     req.studentSession=session;req.student=current;req.school=school;next();
   }
-  const publicSession=(session:StudentSession,student:StudentRow,school:SchoolRuntime)=>({success:true,verificationMethod:'record_match',student:{name:student.name},...(config.multiSchool?{school:{name:school.school.name}}:{}),accountKey:school.identity.accountKey(student),csrfToken:session.csrf,expiresAt:session.expiresAt});
+  const publicSession=(session:StudentSession,student:Pick<StudentRow,'id'|'name'>&{mustSetPassword?:boolean},school:SchoolRuntime)=>({success:true,verificationMethod:'record_match',student:{name:student.name},...(config.multiSchool?{school:{name:school.school.name}}:{}),accountKey:accountKey(config,session.project,session.schoolId,student.id),csrfToken:session.csrf,expiresAt:session.expiresAt,...(school.rpc?{passwords:true,mustSetPassword:Boolean(student.mustSetPassword)}:{})});
   function csrf(req:Request,_res:Response,next:NextFunction){if(!equalToken(req.get('X-CSRF-Token'),req.studentSession.csrf))throw new ApiError(403,'CSRF_REQUIRED','Refresh your student session and try again.');next();}
-  const loginLimit=async(req:Request,_res:Response,next:NextFunction)=>{await limit(`login-ip:${req.ip}`,30,15*60000);next();};
+  // A whole school can share one IP address. Schools with class PINs have their own limits in the database, so
+  // one student's wrong tries must not stop the others; phone-only sign-in keeps its stricter limit in verify().
+  const loginLimit=async(req:Request,_res:Response,next:NextFunction)=>{await limit(`login-any-ip:${req.ip}`,300,15*60000);next();};
   async function chooseSchool(req:Request):Promise<SchoolRuntime>{
     if(!config.multiSchool)return registry.all()[0];
     const pin=validatePin(req.body?.pin);
@@ -54,24 +73,68 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
     if(!pinResolver.isCached(pin))await limit(`pin-ip:${req.ip}`,10,15*60000);
     return pinResolver.resolve(pin);
   }
-  async function verify(req:Request,verifyOnly:boolean){
-    const admission=validateAdmission(verifyOnly?req.body?.admissionNumber:req.body?.admission),phone=verifyOnly?req.body?.phoneNumber:req.body?.phone;
-    const school=await chooseSchool(req);
+  const unavailable=(message:string)=>new ApiError(400,'METHOD_UNAVAILABLE',message);
+  const CLASS_PIN_ONLY='This school signs in with a class PIN or a password.',PHONE_ONLY='Your school does not use passwords yet. Sign in with your phone number.';
+  // Phone-only sign-in, for schools with databaseUrl.
+  async function verifyPhone(req:Request,school:SchoolRuntime,admission:string,phone:unknown){
+    await limit(`login-ip:${req.ip}`,30,15*60000);
     await limit(`login-student:${school.school.project}:${school.school.schoolId}:${admission}`,10,15*60000);
-    return {school,student:await school.identity.verify(admission,phone)};
+    return school.identity!.verify(admission,phone);
+  }
+  // Finishes every sign-in: sets the cookie and ends the browser's previous session, so one student per browser.
+  async function startSession(req:Request,res:Response,school:SchoolRuntime,student:StudentRow|null,rpcToken:string|null){
+    const old=cookieToken(req);let token=randomToken(),expiresAt=Date.now()+config.sessionMs;
+    const session:StudentSession={format:2,project:school.school.project,schoolId:school.school.schoolId,studentId:'',fingerprint:'',csrf:randomToken(),expiresAt};
+    let shown:Pick<StudentRow,'id'|'name'>&{mustSetPassword?:boolean};
+    if(rpcToken){
+      const info=await school.rpc!.session(rpcToken);
+      if(!info){await school.rpc!.signOut(rpcToken);throw new ApiError(401,'STUDENT_REJECTED',FAILED);}
+      shown={id:info.studentId,name:info.name,mustSetPassword:info.mustSetPassword};
+      // The school's database keeps the session (as a hash); its own expiry also applies.
+      expiresAt=session.expiresAt=Math.min(expiresAt,info.expiresAt);session.schoolId=info.schoolId;session.studentId=info.studentId;session.rpcToken=rpcToken;
+      token=`r1.${Buffer.from(seal(session,config.encryptionKey,COOKIE_SESSION),'base64').toString('base64url')}`;
+    }else{
+      shown=student!;session.studentId=student!.id;session.fingerprint=school.identity!.fingerprint(student!);
+      await store.put(digest(token),seal(session,config.encryptionKey),expiresAt);
+    }
+    // A previous session on another school's project must not block this sign-in if that project is unreachable.
+    if(old)await revoke(old).catch(()=>console.error('A replaced student session could not be ended early.'));
+    res.cookie(cookieName,token,{...cookieOptions,maxAge:Math.max(0,expiresAt-Date.now())});res.json(publicSession(session,shown,school));
   }
   app.post('/api/students/verify',loginLimit,express.json({limit:'4kb'}),async(req,res)=>{
-    const {student}=await verify(req,true);res.json(student?{success:true,verificationMethod:'record_match',student:{name:student.name}}:{success:false,message:MISMATCH});
+    const admission=validateAdmission(req.body?.admissionNumber),school=await chooseSchool(req);
+    if(school.rpc)throw unavailable(CLASS_PIN_ONLY);
+    const student=await verifyPhone(req,school,admission,req.body?.phoneNumber);
+    res.json(student?{success:true,verificationMethod:'record_match',student:{name:student.name}}:{success:false,message:MISMATCH});
   });
+  // {method:'password',admission,password} or {admission,phone,classPin}. A databaseUrl school ignores classPin.
   app.post('/api/auth/login',loginLimit,express.json({limit:'4kb'}),async(req,res)=>{
-    const {school,student}=await verify(req,false);if(!student)throw new ApiError(401,'STUDENT_REJECTED',MISMATCH);
-    const token=randomToken(),expiresAt=Date.now()+config.sessionMs;
-    const session:StudentSession={format:2,project:school.school.project,schoolId:school.school.schoolId,studentId:student.id,fingerprint:school.identity.fingerprint(student),csrf:randomToken(),expiresAt};
-    await store.put(digest(token),seal(session,config.encryptionKey),expiresAt);const old=cookieToken(req);if(old)await store.remove(digest(old));
-    res.cookie(cookieName,token,{...cookieOptions,maxAge:config.sessionMs});res.json(publicSession(session,student,school));
+    const {method='class_pin',phone,classPin,password}=req.body||{},admission=validateAdmission(req.body?.admission);
+    if(!['class_pin','password'].includes(method))throw unavailable(CLASS_PIN_ONLY);
+    const school=await chooseSchool(req);
+    if(!school.rpc){
+      if(method==='password')throw unavailable(PHONE_ONLY);
+      const student=await verifyPhone(req,school,admission,phone);if(!student)throw new ApiError(401,'STUDENT_REJECTED',MISMATCH);
+      return startSession(req,res,school,student,null);
+    }
+    const token=method==='password'?await school.rpc.passwordLogin(admission,password):await school.rpc.classPinLogin(admission,phone,classPin);
+    if(!token)throw new ApiError(401,'STUDENT_REJECTED',FAILED);
+    return startSession(req,res,school,null,token);
+  });
+  // First password, reset after a flag, or a change: always with a valid class PIN. Signs the student in.
+  app.post('/api/auth/password',loginLimit,express.json({limit:'4kb'}),async(req,res)=>{
+    const {phone,classPin,newPassword}=req.body||{},admission=validateAdmission(req.body?.admission),school=await chooseSchool(req);
+    if(!school.rpc)throw unavailable(PHONE_ONLY);
+    const token=await school.rpc.setPassword(admission,phone,classPin,newPassword);
+    if(!token)throw new ApiError(401,'STUDENT_REJECTED',FAILED);
+    return startSession(req,res,school,null,token);
+  });
+  app.get('/api/auth/history',authenticate,async(req,res)=>{
+    if(!req.school.rpc)throw unavailable('Your school does not keep a sign-in history yet.');
+    res.json({data:await req.school.rpc.history(req.studentSession.rpcToken!)});
   });
   app.get('/api/auth/session',authenticate,(req,res)=>res.json(publicSession(req.studentSession,req.student,req.school)));
-  app.post('/api/auth/logout',authenticate,csrf,async(req,res)=>{await store.remove(req.sessionHash!);clearCookie(res);res.sendStatus(204);});
+  app.post('/api/auth/logout',authenticate,csrf,async(req,res)=>{await revoke(cookieToken(req)!);clearCookie(res);res.sendStatus(204);});
   async function cloudLimit(req:Request,_res:Response,next:NextFunction){await limit(`cloud:${req.sessionHash}`,120,60000);next();}
   app.post('/api/apps/:app/action',authenticate,csrf,cloudLimit,express.json({limit:'45mb'}),async(req,res)=>{
     const {action,payload={}}=req.body||{};const allowed=APP_ACTIONS[String(req.params.app)]||CLOUD_ACTIONS;
@@ -98,7 +161,7 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
     // LevelUp quiz rules (wrong OTP, closed quiz, deadline passed) are written for students in SQL (plain RAISE = P0001).
     if(!(error instanceof ApiError)&&error.code==='P0001'&&req.path.startsWith('/api/apps/levelup/')&&typeof error.message==='string')mapped=new ApiError(400,'QUIZ_RULE',error.message.slice(0,300));
     else if(!(error instanceof ApiError)){
-      const codes:Record<string,[number,string,string]>={P0002:[404,'NOT_FOUND','This cloud presentation is unavailable.'], '40001':[409,'VERSION_CONFLICT','There is a newer cloud copy. Open it or save a new copy.'], '23505':[409,'VERSION_CONFLICT','This cloud item already exists. Refresh before saving.'], '22023':[400,'INVALID_DOCUMENT','This presentation is invalid or too large.'], '42501':[401,'SIGN_IN_REQUIRED','Your student session ended. Sign in again.']};
+      const codes:Record<string,[number,string,string]>={P0002:[404,'NOT_FOUND','This cloud presentation is unavailable.'], '40001':[409,'VERSION_CONFLICT','There is a newer cloud copy. Open it or save a new copy.'], PT409:[409,'VERSION_CONFLICT','There is a newer cloud copy. Open it or save a new copy.'], '23505':[409,'VERSION_CONFLICT','This cloud item already exists. Refresh before saving.'], '22023':[400,'INVALID_DOCUMENT','This presentation is invalid or too large.'], '42501':[401,'SIGN_IN_REQUIRED','Your student session ended. Sign in again.']};
       if(codes[error.code])mapped=new ApiError(...codes[error.code]);
     }
     const status=mapped instanceof ApiError?mapped.status:error.type==='entity.too.large'?413:error.type==='entity.parse.failed'?400:503;

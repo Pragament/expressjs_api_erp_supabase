@@ -41,7 +41,7 @@ Configure `.env` with:
 | `ALLOWED_ORIGINS` | Exact allowed client origins; no wildcard |
 | `TRUST_PROXY_HOPS` | Exact trusted ingress proxy count: 0 locally; verify the deployment value |
 
-No public Supabase API key, service-role key or JWT signing key is needed by this backend's student verification/cloud path.
+Schools listed in `SCHOOLS_FILE` can use only their public publishable (anon) key instead of a database URL: see [Schools without a database URL](#schools-without-a-database-url). A service-role key or JWT signing key is never needed, and the server refuses one.
 
 Existing data is disposable test data. The migration runner applies each SQL file once with checksums in one transaction and an advisory lock. It requires explicit acknowledgment of the test cloud reset:
 
@@ -82,7 +82,7 @@ Local frontends must all use `localhost` (or all `127.0.0.1`), on different port
 
 Each school has its own Supabase project. One SSO deployment can serve all of them:
 
-1. **First sign-in:** the student enters the **school PIN**, their admission number and their phone. The browser sends all three to `POST /api/auth/login` (`{admission, phone, pin}`).
+1. **First sign-in:** the student enters the **school PIN**, their admission number and their phone. The browser sends all three to `POST /api/auth/login` (`{admission, phone, pin}`). Schools without a database URL also ask for a [class PIN or a password](#student-sign-in-class-pin-or-own-password).
 2. The server asks the PIN service (`PIN_SERVICE_URL`, the one the Ledger uses) which project the PIN belongs to. Then it **matches that project against `SCHOOLS_FILE`**. A PIN only *selects* a school that is already configured on the server. A PIN record that points anywhere else is rejected the same way as a wrong PIN (`SCHOOL_PIN_REJECTED`), so a PIN can never make the server connect to an unknown database.
 3. The student is checked in **that school's** database through its `technikh_sso_runtime` role. The encrypted session records the project and school, and is stored in the **central** session database (`SESSION_DATABASE_URL`).
 4. After that, no PIN is needed. The cookie restores the session in every app, and cloud actions go to the session's school database. A session ends if its school is removed from `SCHOOLS_FILE`.
@@ -103,14 +103,82 @@ npm run normalize:phones -- --apply  # once per school, with SCHOOL_ID/PHONE_DEF
 ```
 Each school's database needs migrations 001–004 and the `technikh_sso_runtime` role. If one school's database is unreachable at startup, that school is logged (by name, never by URL) and the others keep working. Without `SCHOOLS_FILE`, the server runs in the original single-school mode and nothing changes.
 
+## Schools without a database URL
+
+A school in `SCHOOLS_FILE` needs only two values:
+
+```json
+{"schools":[{"supabaseUrl":"https://PROJECT.supabase.co","publishableKey":"sb_publishable_..."}]}
+```
+
+| Field | Without `databaseUrl` | With `databaseUrl` (unchanged) |
+| --- | --- | --- |
+| `supabaseUrl` | required | required |
+| `publishableKey` (or `anonKey`) | required; a secret/service_role key is refused | ignored |
+| `name` | optional; students see it after sign-in, default is the project hostname | optional |
+| `schoolId` | optional; set it only to admit one school of a project that holds several | required |
+| `phoneCountry` | optional, default `IN`; used for numbers typed without `+country` | required |
+
+If no school has a `databaseUrl`, do not set `SESSION_DATABASE_URL`, `DATABASE_URL` or `DATABASE_SSL`. The server never connects to PostgreSQL. Both kinds of school can be in one file; `SESSION_DATABASE_URL` and `DATABASE_SSL=true` are then still required for the old kind.
+
+**Set up the school's project once**, as its administrator. Run Ledger migration `14_student_section_enrollments.sql`, then SSO migrations 001 → 009 in order: either `npm run migrate` from your own computer with the administrative `DATABASE_URL`, or paste each file into the Supabase SQL Editor. Use one way per project: files run in the SQL Editor are not recorded for `npm run migrate`. A project that already has 001–007 needs only 008 and 009, together: 008 alone still allows admission number + phone. Then a Ledger admin creates the class PINs (Ledger → Student Directory → Student sign-in); until then nobody in that school can sign in. `normalize:phones` is not needed: when `phone_e164` is empty, sign-in compares the complete registered `phone`.
+
+### Student sign-in: class PIN or own password
+
+The school PIN still chooses the school. After it, a student uses one of these:
+
+| Method | Needs |
+| --- | --- |
+| Class PIN | 6-digit class PIN + admission number + phone |
+| Own password | admission number + password |
+| Set, change or reset the password | class PIN + admission number + phone + new password. This also signs in |
+
+- A Ledger admin creates a class PIN for a class section with an expiry (at most 30 days) and can revoke it. Only a keyed hash is stored, so the PIN is shown once. Each section has one working PIN: a new one replaces the old.
+- Revoking a PIN signs out the students who used it. Expiry and replacement do not.
+- Every student without a password counts as "must reset", including new and imported ones. An admin can flag anyone. A flagged student cannot use a password until they set a new one with a class PIN; class PIN sign-in still works.
+- Passwords are 8 characters to 72 bytes, not the admission number or phone, stored with bcrypt. Setting a password ends that student's other sessions.
+- A wrong, expired or revoked PIN, a wrong password, admission number or phone, and a flagged password all give the same message.
+- Each sign-in and password change is recorded with time, method and section. Admins see everyone's; students see their own.
+- Students are matched to a section by Ledger's section enrollments, or by the class and section on the student record if they have none.
+
+Admission number + phone alone no longer works for these schools. Schools with a `databaseUrl` keep it, without class PINs and passwords.
+
+How it works (`sql/008_student_rpc_sessions.sql` and `sql/009_class_pins_passwords.sql`):
+
+- The anon key is public, so the database enforces every rule itself. Only `anon` may call these functions, except `student_access_admin`, which is for signed-in Ledger admins:
+
+| Function | Does |
+| --- | --- |
+| `verify_student_class_pin(admission_no, phone, class_pin)` | `{"success":true,"token"}`, `{"success":false}`, or `{"success":false,"locked":true}` |
+| `verify_student_password(admission_no, password)` | The same answers |
+| `set_student_password(admission_no, phone, class_pin, new_password)` | The same answers, and clears the flag |
+| `student_login_history(session_token)` | The student's own latest 100 sign-ins and password changes |
+| `student_access_admin(action, payload)` | Ledger admins: create, list and revoke class PINs, flag students, read all history |
+| `student_session(session_token)` | The signed-in student's name and IDs and whether a password must be set, or null |
+| `student_app_action(session_token, app, action, payload)` | Slide Studio, HTML Studio, LevelUp and Studio activities |
+| `student_share_action(session_token, action, presentation_id)` | Share or unshare a presentation |
+| `student_shared_presentation(presentation_id, share_token)` | Open a share link (no sign-in) |
+| `student_sign_out(session_token)` | Deletes the session |
+
+- 5 wrong tries for one admission number lock that method for 15 minutes; setting a password shares the class PIN limit. 100 wrong tries with one class PIN lock that PIN for 15 minutes, for the whole class; own passwords keep working, and a new PIN works at once. Unknown admission numbers behave the same, so nothing shows whether a student exists. Failures are forgotten 15 minutes after the last one, or after a successful sign-in.
+- The school's project stores only a SHA-256 hash of each session token. A session lasts up to 8 hours (a shorter `SESSION_HOURS` applies; a longer one does not) and ends on sign-out or when the student's phone, admission number or status changes.
+- The browser gets the same HttpOnly cookie as before. Here it holds the encrypted school, CSRF token and session token, so all apps still share one sign-in and no central session database is needed.
+- `anon` cannot read any student table. Ledger staff and LevelUp teachers keep their existing row-level-security access as `authenticated`.
+
+Limits to know about: anyone who knows an admission number can lock it for 15 minutes by typing wrong details. The per-IP, PIN and cloud request limits are in server memory in this mode, so they restart with the server and do not cover direct calls to Supabase. Moving a school from `databaseUrl` to a key signs its students out once; their saved work stays linked.
+
+On Render: upload `schools.json` as a Secret File and set `SCHOOLS_FILE=/etc/secrets/schools.json`. Keep `SESSION_ENCRYPTION_KEY`, `SSO_PUBLIC_URL`, `ALLOWED_ORIGINS` and `TRUST_PROXY_HOPS`. The `*_RPC` settings are not used for these schools.
+
 ## Frontend integration
 
-Slide Studio uses `src/lib/studentCloud.js`, which imports the shared adapter in `client/student-sso.js`. Other apps can copy that dependency-free adapter:
+Slide Studio uses `src/lib/studentCloud.js`, which imports the shared adapter in `client/student-sso.js`. The "set or change my password" form is `client/student-password.js`; copy both files together. Other apps can copy that dependency-free adapter:
 
 ```js
 const sso = createStudentSso({baseUrl: 'https://sso.technikh.com', appId: 'htmlstudio'});
 const session = await sso.restore(); // startup + window focus; HTTP 401 means guest
-const signed = await sso.login(admission, phone); // clear the form phone afterward
+const signed = await sso.loginWithClassPin({admission, phone, classPin, pin}); // clear these fields afterward
+// or: await sso.loginWithPassword({admission, password, pin});
+if (signed.mustSetPassword) openPasswordDialog({sso, pin, onSignedIn}); // from student-password.js
 const saved = await sso.action('save', {id, expected_version: null, document});
 await sso.logout();
 ```
@@ -121,7 +189,9 @@ Keep CSRF/account metadata only in memory, local guest editing independent, and 
 | --- | --- |
 | `GET /healthz` | Liveness; startup checks database/session and identity prerequisites |
 | `POST /api/students/verify` | `{admissionNumber,phoneNumber}` → name-only verification, no session cookie; mismatch HTTP 200 with `success:false` |
-| `POST /api/auth/login` | `{admission,phone}` → shared cookie and safe metadata; mismatch HTTP 401 |
+| `POST /api/auth/login` | `{method:'class_pin',admission,phone,classPin,pin}` or `{method:'password',admission,password,pin}` → shared cookie and safe metadata; mismatch HTTP 401. Schools with a `databaseUrl` need only `{admission,phone,pin}` |
+| `POST /api/auth/password` | `{admission,phone,classPin,newPassword,pin}` → sets the password and signs in (schools without a `databaseUrl`) |
+| `GET /api/auth/history` | The student's own sign-ins and password changes (same schools) |
 | `GET /api/auth/session` | Restore safe metadata; every call rechecks authoritative student |
 | `POST /api/auth/logout` | Cookie + CSRF + JSON `{}`; server-side revocation |
 | `POST /api/apps/:app/action` | Cookie + CSRF + `{action,payload}`; list/load/save through private UUID-bound function |
