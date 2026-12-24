@@ -73,6 +73,15 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
     // sharing one school PIN behind one IP makes one call and counts once.
     return pinResolver.resolve(pin,()=>limit(`pin-ip:${req.ip}`,10,15*60000));
   }
+  // Sign-in: an app may send the school address it saved from an earlier sign-in next to the PIN. It is used only
+  // if it is one of the schools configured here, with this server's own key; then the PIN service is not called.
+  // The student's details are still checked by that school. Any other address is ignored and the PIN decides.
+  async function signInSchool(req:Request):Promise<SchoolRuntime>{
+    if(!config.multiSchool)return registry.all()[0];
+    validatePin(req.body?.pin);
+    const saved=req.body.school;
+    return(typeof saved==='string'&&registry.byProject(saved))||chooseSchool(req);
+  }
   const unavailable=(message:string)=>new ApiError(400,'METHOD_UNAVAILABLE',message);
   const CLASS_PIN_ONLY='This school signs in with a class PIN or a password.',PHONE_ONLY='Your school does not use passwords yet. Sign in with your phone number.';
   // Phone-only sign-in, for schools with databaseUrl.
@@ -99,10 +108,12 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
     }
     // A previous session on another school's project must not block this sign-in if that project is unreachable.
     if(old)await revoke(old).catch(()=>console.error('A replaced student session could not be ended early.'));
-    res.cookie(cookieName,token,{...cookieOptions,maxAge:Math.max(0,expiresAt-Date.now())});res.json(publicSession(session,shown,school));
+    res.cookie(cookieName,token,{...cookieOptions,maxAge:Math.max(0,expiresAt-Date.now())});
+    // The address is public (the PIN service gives it to anyone with the PIN). The app saves it for the next sign-in.
+    const body=publicSession(session,shown,school);res.json(config.multiSchool?{...body,school:{name:school.school.name,url:school.school.project}}:body);
   }
   app.post('/api/students/verify',loginLimit,express.json({limit:'4kb'}),async(req,res)=>{
-    const admission=validateAdmission(req.body?.admissionNumber),school=await chooseSchool(req);
+    const admission=validateAdmission(req.body?.admissionNumber),school=await signInSchool(req);
     if(school.rpc)throw unavailable(CLASS_PIN_ONLY);
     const student=await verifyPhone(req,school,admission,req.body?.phoneNumber);
     res.json(student?{success:true,verificationMethod:'record_match',student:{name:student.name}}:{success:false,message:MISMATCH});
@@ -111,7 +122,7 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
   app.post('/api/auth/login',loginLimit,express.json({limit:'4kb'}),async(req,res)=>{
     const {method='class_pin',phone,classPin,password}=req.body||{},admission=validateAdmission(req.body?.admission);
     if(!['class_pin','password'].includes(method))throw unavailable(CLASS_PIN_ONLY);
-    const school=await chooseSchool(req);
+    const school=await signInSchool(req);
     if(!school.rpc){
       if(method==='password')throw unavailable(PHONE_ONLY);
       const student=await verifyPhone(req,school,admission,phone);if(!student)throw new ApiError(401,'STUDENT_REJECTED',MISMATCH);
@@ -123,7 +134,7 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
   });
   // First password, reset after a flag, or a change: always with a valid class PIN. Signs the student in.
   app.post('/api/auth/password',loginLimit,express.json({limit:'4kb'}),async(req,res)=>{
-    const {phone,classPin,newPassword}=req.body||{},admission=validateAdmission(req.body?.admission),school=await chooseSchool(req);
+    const {phone,classPin,newPassword}=req.body||{},admission=validateAdmission(req.body?.admission),school=await signInSchool(req);
     if(!school.rpc)throw unavailable(PHONE_ONLY);
     const token=await school.rpc.setPassword(admission,phone,classPin,newPassword);
     if(!token)throw new ApiError(401,'STUDENT_REJECTED',FAILED);

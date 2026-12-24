@@ -95,9 +95,9 @@ test('multi-school config reads a private schools file, needs a central session 
 
 test('the school PIN chooses the school: same admission number, separate students, separate accounts, sessions only in the central database',async()=>{
  const f=await fixture();try{
-  const a=await login(f,alpha);assert.equal(a.status,200);assert.deepEqual(a.body.school,{name:'Alpha School'});assert.equal(a.body.student.name,`Synthetic ${alpha.key}`);
+  const a=await login(f,alpha);assert.equal(a.status,200);assert.deepEqual(a.body.school,{name:'Alpha School',url:alpha.url});assert.equal(a.body.student.name,`Synthetic ${alpha.key}`);
   assert.equal((await login(f,beta,beta.pin,alpha.phone)).status,401,'Alpha phone must not open the Beta student with the same admission number');
-  const b=await login(f,beta);assert.equal(b.status,200);assert.deepEqual(b.body.school,{name:'Beta School'});assert.notEqual(b.body.accountKey,a.body.accountKey);
+  const b=await login(f,beta);assert.equal(b.status,200);assert.deepEqual(b.body.school,{name:'Beta School',url:beta.url});assert.notEqual(b.body.accountKey,a.body.accountKey);
   assert.equal((await f.central.query('select count(*)::int as n from student_sso_private.sessions')).rows[0].n,2);
   for(const db of Object.values(f.dbs))assert.equal((await db.query('select count(*)::int as n from student_sso_private.sessions')).rows[0].n,0);
   const restored=await req(f,'get','/api/auth/session').set('Cookie',cookie(a));assert.equal(restored.status,200);assert.equal(restored.body.accountKey,a.body.accountKey);assert.deepEqual(restored.body.school,{name:'Alpha School'});
