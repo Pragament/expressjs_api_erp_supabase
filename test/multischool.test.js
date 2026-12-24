@@ -160,7 +160,7 @@ test('a session stops working when its school is removed from the schools file',
 
 test('client adapter sends the PIN only when given',async()=>{
  const {createStudentSso}=await import('../client/student-sso.js');const bodies=[];
- const client=createStudentSso({appId:'htmlstudio',baseUrl:'http://localhost:3001',fetcher:async(url,init)=>{bodies.push(JSON.parse(init.body||'{}'));return Response.json({data:{},student:{name:'S'},accountKey:'k',csrfToken:'c',expiresAt:Date.now()+60000});}});
+ const client=createStudentSso({appId:'htmlstudio',baseUrl:'http://localhost:3001',fetcher:async(url,init)=>{if(String(url).includes('/config/get'))return Response.json({success:true,config:{url:alpha.url,sso:true}});bodies.push(JSON.parse(init.body||'{}'));return Response.json({data:{},student:{name:'S'},accountKey:'k',csrfToken:'c',expiresAt:Date.now()+60000});}});
  await client.login('00123',alpha.phone);await client.login('00123',alpha.phone,alpha.pin);await client.readShared(id,id);await client.readShared(id,id,alpha.pin);
  assert.equal('pin' in bodies[0],false);assert.equal(bodies[1].pin,alpha.pin);assert.equal('pin' in bodies[2],false);assert.equal(bodies[3].pin,alpha.pin);
  await client.restore();await client.share('share',id);await client.share('share',id,alpha.pin);

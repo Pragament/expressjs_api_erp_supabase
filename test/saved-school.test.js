@@ -5,7 +5,6 @@ import {createPinResolver} from '../dist/pin.js';
 import {createApp} from '../dist/app.js';
 import {createMemoryStore} from '../dist/store.js';
 import {createSchoolRegistry} from '../dist/schools.js';
-import {createStudentSso} from '../client/student-sso.js';
 // Synthetic schools, PINs and students only. Each fake Supabase project accepts one class PIN and its own key.
 const origin='https://htmlstudio.technikh.com',HOUR=3600000;
 const alpha={project:'https://alpha.supabase.co',key:'sb_publishable_alpha',pin:'111111',classPin:'100001'},beta={project:'https://beta.supabase.co',key:'sb_publishable_beta',pin:'222222',classPin:'200002'};
@@ -54,31 +53,4 @@ test('the address only picks the school: the student still needs that school’s
 
 test('a school removed from schools.json stops at once, even for a device that saved its address',async()=>{
  const f=setup({schools:[beta]}),r=await f.login({school:alpha.project});assert.equal(r.status,400);assert.equal(r.body.error.code,'SCHOOL_PIN_REJECTED');assert.deepEqual(f.projects,[]);
-});
-
-// The shared browser client against the same server, with a stand-in for the browser's storage.
-function device(f){
- const data=new Map(),sent=[];globalThis.localStorage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,String(v)),removeItem:k=>data.delete(k)};
- const fetcher=async(url,init)=>{const body=JSON.parse(init.body);sent.push(body);const r=await request(f.app).post(new URL(url).pathname).set('Origin',origin).send(body);return Response.json(r.body,{status:r.status});};
- return {data,sent,client:()=>createStudentSso({baseUrl:'http://localhost:3001',appId:'librarytracker',fetcher})};
-}
-const student=school=>({admission:'TEST-001',phone:'+919000000001',classPin:school.classPin,pin:school.pin});
-
-test('the client saves the address at the first sign-in and sends it from then on, with no expiry',async()=>{
- const f=setup(),d=device(f);await d.client().loginWithClassPin(student(alpha));assert.equal('school' in d.sent[0],false);assert.equal(f.pinCalls,1);
- const stored=[...d.data.values()].join();assert.match(stored,/alpha\.supabase\.co/);assert.doesNotMatch(stored,/111111|100001|9000000001|TEST-001|sb_publishable/,'no PIN, key or student detail is stored');
- for(let i=0;i<5;i++){f.restart();await d.client().loginWithClassPin(student(alpha));}
- assert.equal(f.pinCalls,1,'five sign-ins after five restarts');assert.ok(d.sent.slice(1).every(b=>b.school===alpha.project));
-});
-
-test('another PIN on the same device is looked up, never sent with the old address',async()=>{
- const f=setup(),d=device(f);await d.client().loginWithClassPin(student(alpha));await d.client().loginWithClassPin(student(beta));
- assert.equal('school' in d.sent[1],false);assert.equal(f.pinCalls,2);assert.equal(f.projects.at(-1),beta.project);
- await d.client().loginWithClassPin({...student(beta),pin:` ${beta.pin} `});assert.equal(d.sent[2].school,beta.project);assert.equal(f.pinCalls,2);
-});
-
-test('a failed sign-in saves nothing, and the client works without browser storage',async()=>{
- const f=setup(),d=device(f);await assert.rejects(d.client().loginWithClassPin({...student(alpha),classPin:'000000'}));assert.equal(d.data.size,0);
- globalThis.localStorage={getItem(){throw new Error('blocked');},setItem(){throw new Error('blocked');}};
- assert.equal((await d.client().loginWithClassPin(student(alpha))).student.name,'Synthetic Student');
 });

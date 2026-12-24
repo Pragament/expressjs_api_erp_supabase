@@ -90,8 +90,8 @@ Each school has its own Supabase project. One SSO deployment can serve all of th
 Guardrails:
 - PIN answers are kept in memory: a found PIN until the server restarts, a wrong PIN for 5 minutes. At most 1000 of each are kept; the oldest goes first. Many sign-ins with the same PIN at the same moment share one call to the PIN service. The memory is empty after a restart, or after a free Render service sleeps.
 - To change a school's PIN, register a new one: it works at once (within 5 minutes if someone tried it before it was registered). A deleted PIN, or a PIN moved to another project, keeps choosing its old school until the server restarts. A PIN only chooses the school: students still need their own sign-in details.
-- After a sign-in the app keeps the school's address on the device, with no expiry, and sends it with the PIN at the next sign-in (`school` in `/api/auth/login`, `/api/auth/password` and `/api/students/verify`). The server uses it only if that address is in `SCHOOLS_FILE`, with its own key from that file, and then makes no PIN call, also after a restart or sleep. Any other address is ignored and the PIN is looked up. So the PIN service is needed only until a device's first successful sign-in with a PIN. Share links and parent reports still use the PIN.
-- To stop a school at once, remove it from `SCHOOLS_FILE`. Deleting a PIN does not stop devices that already saved the address.
+- The app looks a PIN up in the PIN service once per device, keeps the answer with no expiry, and sends the school's address with the PIN at every sign-in (`school` in `/api/auth/login`, `/api/auth/password` and `/api/students/verify`). The server uses it only if that address is in `SCHOOLS_FILE`, with its own key from that file, and then makes no PIN call, also after a restart or sleep. Any other address is ignored and the PIN is looked up. A device needs the PIN service only until its first successful sign-in with a PIN. Share links and parent reports still use the PIN.
+- To stop a school that uses this server at once, remove it from `SCHOOLS_FILE`. Deleting a PIN does not stop devices that already saved the address.
 - PINs that need a call to the PIN service are limited to 10 per IP per 15 minutes, on top of the existing login limits.
 - If the PIN service is down, waking up, rate limited or returns an error, a PIN already in memory keeps working. Any other PIN gets a retryable `503 PIN_SERVICE_UNAVAILABLE`, never "wrong PIN".
 - In multi-school mode, share links carry the school PIN (`?pin=…&id=…#share=<token>`). `POST /api/apps/slidestudio/share` with `action: 'share'` needs `{action, id, pin}`, and the PIN must belong to the signed-in student's own school (else 400 `SCHOOL_PIN_MISMATCH`). `POST /api/shared/slidestudio/read` needs `{id, token, pin}` and picks the school from the PIN exactly like sign-in. `unshare` needs no PIN.
@@ -173,6 +173,27 @@ How it works (`sql/008_student_rpc_sessions.sql` and `sql/009_class_pins_passwor
 Limits to know about: anyone who knows an admission number can lock it for 15 minutes by typing wrong details. The per-IP, PIN and cloud request limits are in server memory in this mode, so they restart with the server and do not cover direct calls to Supabase. Moving a school from `databaseUrl` to a key signs its students out once; their saved work stays linked.
 
 On Render: upload `schools.json` as a Secret File and set `SCHOOLS_FILE=/etc/secrets/schools.json`. Keep `SESSION_ENCRYPTION_KEY`, `SSO_PUBLIC_URL`, `ALLOWED_ORIGINS` and `TRUST_PROXY_HOPS`. The `*_RPC` settings are not used for these schools.
+
+## Turning the shared sign-in on or off for a school
+
+The PIN record's config JSON (Config Manager) can hold an `sso` setting. The apps read it; this server does not.
+
+| Setting | Result |
+|---|---|
+| missing, or `"sso": false` | Off for every app. |
+| `"sso": true` | On for every app: students sign in through this server, once for all apps. |
+| `"sso": {"levelup": true}` | On for that app only. App names: `levelup`, `htmlstudio`, `slidestudio`, `librarytracker`. |
+
+Only the exact value `true` turns it on. If this server is down, an app with it on does not switch to direct sign-in. With it off, the app signs in directly to the school's own Supabase with the public key from the PIN record.
+
+- The student fills in the same form, but signs in separately in each app and each browser tab.
+- The school's database still checks the class PIN or password, limits wrong tries and ends sessions (migrations 008 and 009). It also needs the migrations of the apps it uses: 010 and 012 for LevelUp, 013 for Library.
+- The session token is in that tab's `sessionStorage`, where a script bug in the app could read it. The shared server keeps it in a cookie that scripts cannot read, so on is the safer choice.
+- LevelUp parent report links need this server.
+- Devices keep the PIN answer with no expiry. A changed setting reaches them only with a new PIN.
+- Turning it off or on changes the student's account key, so the next save of a project that is already open makes a new copy.
+- **A school that uses this server needs `"sso": true` in its PIN record before the apps are updated.** Without it, its students sign in directly.
+- **Off is the default, so PIN records must be approved by someone trusted.** With it off, a false record could send a student's details to someone else's project.
 
 ## Frontend integration
 
