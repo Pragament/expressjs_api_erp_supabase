@@ -69,10 +69,9 @@ export function createApp({config,store,identity,cloud,schools,pins}:{config:Con
   async function chooseSchool(req:Request):Promise<SchoolRuntime>{
     if(!config.multiSchool)return registry.all()[0];
     const pin=validatePin(req.body?.pin);
-    // PIN guesses that are not a recently confirmed PIN are limited per IP. A whole class sharing one
-    // school PIN behind one IP hits the cache after the first success and is not counted.
-    if(!pinResolver.isCached(pin))await limit(`pin-ip:${req.ip}`,10,15*60000);
-    return pinResolver.resolve(pin);
+    // Counts only PINs that need a call to the PIN service, so guessing stays limited per IP. A whole class
+    // sharing one school PIN behind one IP makes one call and counts once.
+    return pinResolver.resolve(pin,()=>limit(`pin-ip:${req.ip}`,10,15*60000));
   }
   const unavailable=(message:string)=>new ApiError(400,'METHOD_UNAVAILABLE',message);
   const CLASS_PIN_ONLY='This school signs in with a class PIN or a password.',PHONE_ONLY='Your school does not use passwords yet. Sign in with your phone number.';

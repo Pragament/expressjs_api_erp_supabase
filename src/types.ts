@@ -42,7 +42,8 @@ export interface SchoolRegistry {
   all():SchoolRuntime[];byProject(project:string):SchoolRuntime|null;
   bySession(session:{project:string;schoolId:string}):SchoolRuntime|null;byKey(key:unknown):SchoolRuntime|null;
 }
-export interface PinResolver {resolve(pin:string):Promise<SchoolRuntime>;isCached(pin:string):boolean;}
+// beforeAsking runs only when the PIN service has to be called, and may throw to stop that call.
+export interface PinResolver {resolve(pin:string,beforeAsking?:()=>Promise<void>):Promise<SchoolRuntime>;}
 export interface Cloud {
   action(app:string,session:StudentSession,action:string,payload:Record<string,unknown>):Promise<unknown>;
   share(session:StudentSession,action:string,id:string):Promise<unknown>;

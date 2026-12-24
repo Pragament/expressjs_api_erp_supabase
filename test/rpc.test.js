@@ -37,7 +37,7 @@ async function supabase(target,init){
  try{const rows=await asRole('anon',`select public.${name}(${names.map((n,i)=>`${n}=>$${i+1}`).join(',')}) as r`,values);return Response.json(rows[0].r===''?null:rows[0].r);}
  catch(error){return Response.json({code:error.code,message:error.message},{status:400});}
 }
-const pins=registry=>({isCached:()=>true,resolve:async()=>registry.all()[0]});
+const pins=registry=>({resolve:async()=>registry.all()[0]});
 const build=(cfg,store=createMemoryStore())=>{const registry=createSchoolRegistry({config:cfg,poolFor:()=>db,fetcher:supabase});return createApp({config:cfg,store,schools:registry,pins:pins(registry)});};
 
 before(async()=>{
@@ -202,7 +202,7 @@ test('a databaseUrl school and a key-only school work side by side; an unreachab
  const mixed=readConfig({...base,DATABASE_SSL:'true',SESSION_DATABASE_URL:'postgresql://central',SCHOOLS_FILE:await schoolsFile([old,{supabaseUrl:url,publishableKey:key}])});
  await db.query('update public.students set phone_e164=$1 where id=$2',[phone,studentA]);
  const registry=createSchoolRegistry({config:mixed,poolFor:()=>db,fetcher:supabase});
- app=createApp({config:mixed,store:createStore(db),schools:registry,pins:{isCached:()=>true,resolve:async p=>registry.all()[p==='old'?0:1]}});
+ app=createApp({config:mixed,store:createStore(db),schools:registry,pins:{resolve:async p=>registry.all()[p==='old'?0:1]}});
  const viaDatabase=await req('post','/api/auth/login').send({admission:'00123',phone,pin:'old'});assert.equal(viaDatabase.status,200);assert.equal('passwords' in viaDatabase.body,false);
  const refused=await req('post','/api/auth/login').send({method:'password',admission:'00123',password:secret,pin:'old'});assert.equal(refused.body.error.code,'METHOD_UNAVAILABLE');
  assert.equal((await req('post','/api/auth/login').send({admission:'00123',phone,classPin:'000000',pin:'old'})).status,200,'a databaseUrl school ignores the class PIN');assert.match(cookie(viaDatabase),/=[\w-]{43}$/);assert.equal(calls.length,0);
