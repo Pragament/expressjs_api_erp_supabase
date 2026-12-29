@@ -295,6 +295,12 @@ The subject stays in `syllabus_tag`. Old rows and old CSV imports keep these col
 database (`npm run migrate`, or paste the file into the SQL Editor), then deploy this server. It is safe to run
 twice and stops with a clear message if 010 is missing. Number 011 is kept for the parent-share migration.
 
+### Activity link (migration 015)
+
+Migration 015 adds the optional text column `activity_url` to `public.question_bank`, and `result_report` returns it for
+each question. LevelUp then links the question to its activity in the student's own report. Apply it after 012. Parent
+share links (011) do not include it.
+
 ### Library books and loans (migration 013)
 
 Migration 013 moves Library Tracker books and loans to the school's own project. It adds four tables, each with
