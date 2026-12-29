@@ -187,7 +187,7 @@ The PIN record's config JSON (Config Manager) can hold an `sso` setting. The app
 Only the exact value `true` turns it on. If this server is down, an app with it on does not switch to direct sign-in. With it off, the app signs in directly to the school's own Supabase with the public key from the PIN record.
 
 - The student fills in the same form, but signs in separately in each app and each browser tab.
-- The school's database still checks the class PIN or password, limits wrong tries and ends sessions (migrations 008 and 009). It also needs the migrations of the apps it uses: 010 and 012 for LevelUp, 013 for Library.
+- The school's database still checks the class PIN or password, limits wrong tries and ends sessions (migrations 008 and 009). It also needs the migrations of the apps it uses: 010 and 012 for LevelUp, 013 to 017 for Library.
 - The session token is in that tab's `sessionStorage`, where a script bug in the app could read it. The shared server keeps it in a cookie that scripts cannot read, so on is the safer choice.
 - LevelUp parent report links need this server.
 - Devices keep the PIN answer with no expiry. A changed setting reaches them only with a new PIN.
@@ -356,12 +356,66 @@ with an empty `search_path`.
 
 See `sql/014_library_find_students.sql`.
 
+**Kits and materials (migration 015).** 015 adds two tables for things the library keeps by number, not as single copies
+(kits, cardboard, scissors, glue):
+
+- `library_items`: `kind` (`kit` or `material`), name (unique per school and kind, ignoring capitals and spaces at the
+  ends), unit, class, subject, contents, `returnable`, `on_hand` and `status` (`active` or `archived`). A new item starts
+  with `on_hand` 0, which means out of stock.
+- `library_item_moves`: the history, one row for each stock change. Rows are only ever added.
+
+The same people as above can read both tables, add items and change everything except `on_hand`. Nobody can write
+`on_hand` or the history directly, not even with the service key, and nobody can delete an item (archive it). Use a plain
+insert for a new item and a plain update for an existing one: a REST upsert also writes `school_id`, so it is refused.
+Two functions, for signed-in users only:
+- `select public.library_change_item_stock('<item id>', 'add', 5, 'New box')` changes the stock and returns
+  `{id, on_hand}` (`42501` without library access). The mode is `add`, `remove` (broken, lost or used up) or `set`
+  (after counting). Stock stays between 0 and 100000, an archived item is refused, and when two people change one item
+  at the same time both changes count.
+- `select public.library_is_admin()` returns true for an `admin` or `super_admin` of the Library or the Ledger. It never
+  fails: everyone else signed in gets false.
+
+See `sql/015_library_items.sql`.
+
+**Catalogue import (migration 016).** A school admin (`library_is_admin()`) adds a list of books, kits and materials in
+one go. Librarians who are not admins get `42501`. Everything arrives out of stock: books without a copy, kits and
+materials with `on_hand` 0. A `stock` column in the list is ignored. Books, items and stock that are already there never change.
+
+`select public.library_import_catalog('{"rows":[{"row":2,"type":"book","name":"...","author":"...","isbn":"..."}]}'::jsonb, true)`
+is a dry run: it gives the same answer as the real run (`false`) and writes nothing. At most 5000 rows at a time.
+
+- Names are compared without capitals and extra spaces. Kits and materials match on kind and name, archived ones too.
+- A book with an ISBN matches that ISBN, or else the same title and author without an ISBN. A book without an ISBN
+  matches any book with the same title and author. Two ISBNs of one title are two books.
+- The same rules apply inside the list, so importing it twice makes nothing new.
+- Bad rows are skipped and reported with their row number; the other rows go in.
+
+The payload, the rules and the answer are described at the top of `sql/016_library_catalog_import.sql`.
+
+**Lending kits and materials (migration 017).** 017 adds `library_item_loans`: item, student, `qty`, `returned_qty`,
+`lost_qty`, `due_at` and `closed_at` (empty while something is still out), and `lost_note` with the notes about lost ones. Librarians can read it; nobody writes it
+directly. Two functions, for the same people as above (`42501` for everyone else):
+
+- `select public.library_issue_item('<item id>', '<student id>', 2)` lends 2 for 14 days, lowers `on_hand` and returns
+  `{loan_id, item_id, on_hand, qty, due_at, closed}`. Optional: `p_due_at`, `p_note` and `p_request`, an id made by the
+  page: the same request sent again gives the first answer and lends nothing more. An item that is not `returnable` is
+  handed out: no due date, and the loan is closed at once.
+- `select public.library_return_item('<loan id>', 2, 1, 1)` says: 2 were still out, 1 came back, 1 is lost. It returns
+  `{loan_id, item_id, on_hand, left, closed}`. Only what came back goes into `on_hand`. If the first number is no longer
+  right, nothing changes, so the same return sent twice counts once. It also works for archived items and for students
+  who have left.
+
+See `sql/017_library_item_loans.sql`.
+
 **Deploy.**
 1. Apply 013 on each school database after 010/012 (`npm run migrate`, or paste the file into the SQL Editor).
    It is safe to run twice. It does not need 011. It also redefines `public.student_app_action` from 008 with one
    more branch (`librarytracker`); the other branches are unchanged.
    Then apply 014 (the student lookup and count functions for librarians); it needs 013 and the Ledger's `class`, `section` and
    `roll_number` columns on `public.students`.
+   Then apply 015 (kits and materials); it needs 013 only.
+   Then apply 016 (the catalogue import for admins); it needs 015.
+   Then apply 017 (lending kits and materials); it needs 013, 014 and 015.
 2. Deploy this server. Schools without a database URL need nothing else. Schools with `databaseUrl` also need
    `LIBRARYTRACKER_RPC=library_student_action`, like `LEVELUP_RPC`.
 3. The Library Tracker's production origin is `https://library.technikh.com`. It is in the default origin list;

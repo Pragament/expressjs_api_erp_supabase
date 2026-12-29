@@ -64,7 +64,7 @@ before(async()=>{
  await db.query('insert into public.students(id,school_id,admission_number,name) values($1,$2,$3,$4),($5,$2,$6,$7),($8,$9,$3,$10)',[studentA,school,'00123','Synthetic A',studentB,'00124','Synthetic B',foreign,otherSchool,'Foreign']);
  const migrations=(await readFile(new URL('../dist/migrate.js',import.meta.url),'utf8')).match(/0\d\d_\w+\.sql/g);
  for(const name of [...new Set(migrations)])await db.exec(await readFile(new URL(`../sql/${name}`,import.meta.url),'utf8'));
- for(const name of ['008_student_rpc_sessions.sql','009_class_pins_passwords.sql','010_levelup_result_report.sql','012_question_tags.sql','013_library_books_loans.sql','014_library_find_students.sql'])await db.exec(await readFile(new URL(`../sql/${name}`,import.meta.url),'utf8')); // safe to run twice
+ for(const name of ['008_student_rpc_sessions.sql','009_class_pins_passwords.sql','010_levelup_result_report.sql','012_question_tags.sql','013_library_books_loans.sql','014_library_find_students.sql','015_library_items.sql','016_library_catalog_import.sql','017_library_item_loans.sql'])await db.exec(await readFile(new URL(`../sql/${name}`,import.meta.url),'utf8')); // safe to run twice
  config=readConfig({...base,SCHOOLS_FILE:await schoolsFile([{supabaseUrl:url,publishableKey:key}])});
 });
 after(()=>db.close());
