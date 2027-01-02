@@ -12,7 +12,7 @@ const FAILED="Those details didn't work. Check them, or use your class PIN to se
 
 // Cloud apps take list/load/save, HTML Studio also the actions of the question picker; LevelUp takes its quiz actions (student_sso_private.levelup_student_action).
 const CLOUD_ACTIONS=['list','load','save'];
-const APP_ACTIONS:Record<string,string[]>={levelup:['profile','open','start','submit','history','review','vote','activities','activity_template','activity_submit','result_report'],
+const APP_ACTIONS:Record<string,string[]>={levelup:['profile','open','prepare','start','submit','history','review','vote','activities','activity_template','activity_submit','result_report'],
   htmlstudio:[...CLOUD_ACTIONS,'question_list','question_take','question_upload'],
   librarytracker:['catalog','my_loans','my_reservations','reserve','cancel_reservation']};
 export function createApp({config,store,identity,cloud,schools,pins}:{config:Config;store:SessionStore;identity?:Identity;cloud?:Cloud;schools?:SchoolRegistry;pins?:PinResolver}){

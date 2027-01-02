@@ -187,7 +187,7 @@ The PIN record's config JSON (Config Manager) can hold an `sso` setting. The app
 Only the exact value `true` turns it on. If this server is down, an app with it on does not switch to direct sign-in. With it off, the app signs in directly to the school's own Supabase with the public key from the PIN record.
 
 - The student fills in the same form, but signs in separately in each app and each browser tab.
-- The school's database still checks the class PIN or password, limits wrong tries and ends sessions (migrations 008 and 009). It also needs the migrations of the apps it uses: 010 and 012 for LevelUp, 013 for Library.
+- The school's database still checks the class PIN or password, limits wrong tries and ends sessions (migrations 008 and 009). It also needs the migrations of the apps it uses: 010, 012 and 020 for LevelUp, 013 for Library.
 - The session token is in that tab's `sessionStorage`, where a script bug in the app could read it. The shared server keeps it in a cookie that scripts cannot read, so on is the safer choice.
 - LevelUp parent report links need this server.
 - Devices keep the PIN answer with no expiry. A changed setting reaches them only with a new PIN.
@@ -294,6 +294,28 @@ The subject stays in `syllabus_tag`. Old rows and old CSV imports keep these col
 `topic` and `subtopic`; students then see the same tag chips as teachers. Apply it after 010 on each school
 database (`npm run migrate`, or paste the file into the SQL Editor), then deploy this server. It is safe to run
 twice and stops with a clear message if 010 is missing. Number 011 is kept for the parent-share migration.
+
+### LevelUp offline quizzes (migration 020)
+
+Migration 020 lets a quiz in offline mode run on a PC without internet. Apply it after 005 (and after 006, 010 and 012
+where they are used) on each school database (`npm run migrate`, or paste the file into the SQL Editor), then deploy this
+server. It is safe to run twice. Numbers 015 to 019 belong to other open changes.
+
+- `prepare {quiz_id}`, only for quizzes with `offline_mode`: fixes the student's questions or paper once and returns them
+  without answers, with `start_salt`, `start_hash` (`sha256(start_salt + ':' + Start OTP)` in hex), `duration_minutes` and
+  `server_now`. No time runs: a prepared student is not started, expired or in any report, and does not stop "release".
+  A submitted quiz returns `{submitted:true}`, a closed one `{closed:true}`, and one that already runs online
+  `{online:true}`. Once a student has a choice paper, its papers cannot be changed any more, as after a start.
+- `submit {quiz_id, otp, answers, attachments, started_at, finished_at}` with the two times of the PC: a late upload is
+  accepted, the Submit OTP is still checked, and sending it again is safe. The reply also has `same_answers`: false means
+  that other answers, from another PC, were saved before. A closed choice quiz refuses until the teacher reopens it.
+- `student_results` and `choice_attempts` get `started_at`, `finished_at`, `uploaded_at` and `late_minutes`, empty for every
+  other result. Times that cannot be right (before `prepare`, in the future, longer than the quiz) are left empty; the
+  answers still count. Teachers read them in `student_results`, and for choice quizzes with `choice_offline_times(quiz)`.
+- Online quizzes, and older pages that start an offline quiz with the OTP online, get the same answers as before, with the
+  90 seconds after the deadline.
+
+The OTP is short, so somebody with tools can work it out from the hash. This is a classroom gate, not strong security.
 
 ### Library books and loans (migration 013)
 
